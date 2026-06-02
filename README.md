@@ -1,17 +1,16 @@
 # cbdaemon
 
-Bidirectional clipboard sharing between a macOS host and a Whonix 18 Workstation
-guest (LXQt / Wayland) running under UTM.
+Bidirectional clipboard sharing between a Whonix 18 Workstation guest and a
+host machine (macOS, Windows, or Linux) running the VM.
 
 Clipboard sharing is broken in Whonix 18 because the standard guest-tools
 mechanism (`spice-vdagent`) only syncs via X11 and cannot reach the wlroots
 Wayland compositor. `cbdaemon` works around this by relaying clipboard text
-through a plain file inside a shared folder that both machines can see.
+through a plain relay file inside a shared folder that both machines can see.
 
-> **Platform status:** Tested on macOS host with UTM only. Testing on Windows
-> and Linux hosts with VirtualBox is in progress. Shared folder paths,
-> permissions, and mount behaviour will differ — proceed with caution on
-> untested configurations.
+> **Platform status:** Tested on macOS host (UTM) and Windows host
+> (VirtualBox) with Whonix 18 guest. Linux host support is implemented but
+> not yet verified end-to-end.
 
 ---
 
@@ -35,8 +34,12 @@ through a plain file inside a shared folder that both machines can see.
 | Whonix 18 guest (Wayland) | `wl-clipboard` (`wl-copy` / `wl-paste`) |
 | Whonix 18 guest (X11 fallback) | `xclip` |
 | macOS host | `pbcopy` / `pbpaste` (built-in) |
+| Windows host | `powershell` (built-in), Python 3.11+ from [python.org](https://www.python.org/downloads/) |
 
-Python 3.11 or later is required (for `tomllib`).
+Python 3.11 or later is required on all platforms (for `tomllib`). On macOS
+and Linux it is typically pre-installed. On Windows it must be installed
+manually — use the **python.org installer** and check **"Add Python to PATH"**
+during setup. The Microsoft Store version works but is not recommended.
 
 ---
 
@@ -45,12 +48,11 @@ Python 3.11 or later is required (for `tomllib`).
 ### macOS host
 
 ```sh
-# First run — cbdaemon will prompt for the shared clipboard file path
+# First run — cbdaemon will prompt for the shared folder path
 ./cbdaemon
 
 # Or supply it directly with --set (skips the prompt)
-# Use the path as the shared folder appears on macOS (set in UTM sharing settings)
-./cbdaemon --set ~/Shared/clipboard.txt
+./cbdaemon --set ~/Shared
 ```
 
 ### Whonix guest
@@ -63,17 +65,48 @@ below before running on the guest.
 cp /mnt/shared/cbdaemon ~/.local/bin/cbdaemon
 chmod +x ~/.local/bin/cbdaemon
 
-# First run — cbdaemon will prompt for the shared clipboard file path
+# First run — cbdaemon will prompt for the shared folder path
 cbdaemon
 
 # Or supply it directly with --set (skips the prompt)
-cbdaemon --set /mnt/shared/clipboard.txt
+cbdaemon --set /mnt/shared
 ```
 
-Both machines must point at the **same file**. The paths will differ — on macOS
-the shared folder appears wherever UTM maps it (e.g. `~/Shared/`), and on
-the guest it is mounted at `/mnt/shared/` — but they must refer to the same
-physical location.
+### Windows host
+
+**First-time setup — Python**
+
+Python is not pre-installed on Windows. Install it from [python.org](https://www.python.org/downloads/) (3.11 or later):
+
+1. Download the installer from python.org (not the Microsoft Store version).
+2. Run it and check **"Add Python to PATH"** before clicking Install.
+3. Verify: open a new PowerShell window and run `python --version`.
+
+**First-time setup — UI mode only**
+
+The `--ui` ncurses panel requires an extra package on Windows:
+
+```cmd
+pip install windows-curses
+```
+
+Skip this if you only use headless mode.
+
+**Running cbdaemon**
+
+```cmd
+python cbdaemon
+
+rem Or supply it directly with --set (skips the prompt)
+python cbdaemon --set V:\
+```
+
+Use `python`, not `python3` — Python on Windows installs as `python` by default.
+
+Both machines must point at the **same folder**. The paths differ per machine
+(e.g. `~/Shared` on macOS, `/mnt/shared` on the guest, `V:\` on Windows) but
+must refer to the same physical shared folder. cbdaemon creates its relay files
+inside automatically — you never need to create or name any files.
 
 ---
 
@@ -83,23 +116,24 @@ Config is stored in `~/.config/cbdaemon/config.toml` and is created
 automatically on first run. You can edit it directly with any text editor.
 
 ```toml
-# Path to the shared relay file. Must be the same file as seen from each
-# machine (the paths may differ; the file must be the same).
-clipboard_file = "/mnt/shared/clipboard.txt"
+# Path to the shared folder. cbdaemon creates its relay files inside it
+# automatically — you never need to create or name any files yourself.
+# The path will differ per machine (e.g. /mnt/shared on the guest,
+# V:\ on a Windows host) but must point at the same physical folder.
+clipboard_dir = "/mnt/shared"
 
-# Show the active clipboard path and wait for Enter before starting.
+# Show the active config and wait for Enter before starting.
 # Set to false for systemd units, LXQt autostart, or any unattended launch.
 confirm_on_start = true
 
 # Clipboard content larger than this is skipped and a warning is logged
-# (neither sent nor received). Protects against runaway writes to the shared file.
+# (neither sent nor received). Protects against runaway writes to the shared folder.
 max_clipboard_mb = 5
 ```
 
-On first run cbdaemon prompts for `clipboard_file` and writes the file
-automatically. Use `cbdaemon --set <path>` to change it later without
-editing the file by hand. If upgrading from an older version that used
-`config.txt`, cbdaemon will migrate the path to `config.toml` automatically.
+On first run cbdaemon prompts for the shared folder path and writes the config
+automatically. Use `cbdaemon --set <folder>` to change it later. If upgrading
+from an older version, cbdaemon migrates your old config automatically.
 
 
 ---
@@ -130,8 +164,8 @@ folder mount.
       before starting cbdaemon.
 - [ ] `cbdaemon` script copied to `~/.local/bin/cbdaemon` on the guest and made
       executable (`chmod +x`).
-- [ ] Both sides configured with the shared clipboard file path — either via the
-      interactive prompt on first run, or `cbdaemon --set <path>`.
+- [ ] Both sides configured with the shared folder path — either via the
+      interactive prompt on first run, or `cbdaemon --set <folder>`.
 - [ ] Shared folder is on encrypted or RAM-backed storage (see Security notes).
 
 ---
@@ -139,9 +173,9 @@ folder mount.
 ## Usage
 
 ```
-cbdaemon [--set FILE] [--ui] [--start-paused] [--verbose] [--version]
+cbdaemon [--set DIR] [--ui] [--start-paused] [--verbose] [--version]
 
-  --set FILE       Save FILE as the shared clipboard path and start
+  --set DIR        Save DIR as the shared folder path in config and start
   --ui             Show an interactive ncurses status/pause panel
   --start-paused   Start with clipboard sync paused
   --verbose, -v    Enable informational log output

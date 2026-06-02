@@ -14,36 +14,28 @@ GNU General Public License for more details.
 
 
 Description:
-A daemon for automated shared clipboard functionality using a shared clipboard
-file that both hosts connect to.
-For Linux hosts only; the daemon will automatically detect whether the user is
-running X11 or Wayland and act accordingly.
-The daemon will connect to a clipboard file (where string data is read and
-written from) defined in ~/.config/cbdaemon/config.toml. On first run you will
-be prompted for the path. Use "cbdaemon --set <path>" to change it at any time.
-You have to manually make sure the shared clipboard directory exists.
-Script will create a trigger file (".cbdaemon-trigger") in the same directory
-as the clipboard file; this file is used for connected hosts to signal to each
-other whether stuff has been pushed to the clipboard file.
-Script will loop, polling for both local and external changes to the clipboard
-and pushing if necessary. Polls alternating every 0.15 seconds which of course
-can be altered to your liking.
+Bidirectional clipboard relay daemon for a Whonix 18 Workstation guest and a
+host machine (macOS, Linux, or Windows). Syncs clipboard text through a plain
+relay file inside a shared folder that both machines can access.
 
-Dependencies: wl-clipboard (Wayland), xclip (X11). macOS uses built-in pbcopy/pbpaste.
+Config: ~/.config/cbdaemon/config.toml
+  clipboard_dir    — path to the shared folder (prompted on first run)
+  confirm_on_start — show active config and wait for Enter before starting
+  max_clipboard_mb — size cap; content above this is skipped
+
+The relay file and trigger file are created automatically inside clipboard_dir.
+Use "cbdaemon --set <folder>" to change the shared folder at any time.
+
+Trigger watching uses OS file-system events (inotify on Linux, kqueue on
+macOS) for near-instant sync. A polling fallback is used on other platforms.
+
+Dependencies:
+  Wayland guest  — wl-clipboard (wl-copy / wl-paste)
+  X11 guest      — xclip
+  macOS host     — pbcopy / pbpaste (built-in)
+  Windows host   — PowerShell (built-in); pip install windows-curses for --ui
 
 Written by: tylereaston, for the Whonix community.
-
--------------------------------------------------------------------------------
-NOTE: This is an annotated + extended copy. Comments (lines starting with #)
-explain how the script works. Behaviour vs the original is unchanged in the
-default (headless) mode. Clearly-marked additions:
-  * "### ADDED FOR macOS"  - a macOS branch in init_cl_functions().
-  * "### ADDED: UI"        - an optional ncurses status/pause panel, enabled
-                             with the --ui flag. Uses only the Python standard
-                             library (curses + threading), so it needs NO new
-                             packages on Whonix or macOS.
-Running with no flags behaves exactly like the original headless daemon.
--------------------------------------------------------------------------------
 '''
 
 # ----- Standard library imports -----
@@ -51,7 +43,7 @@ import sys          # access to command-line arguments (sys.argv) and sys.exit()
 import os           # filesystem paths, home directory, file existence/size checks
 import time         # used for the sleep() delay between polling cycles
 import subprocess   # used to call the wl-copy / wl-paste programs directly on Wayland
-import threading    # ### ADDED: UI - runs the sync loop in the background while the UI is on screen
+import threading    # background sync worker thread for --ui mode
 import tempfile     # used for atomic file writes (write to tmp, then os.replace)
 import errno        # named error codes for readable OSError handling (e.g. errno.ENOENT)
 import argparse     # command-line argument parsing (replaces hand-rolled parse_args)
@@ -69,7 +61,7 @@ try:
 except ImportError:
     tomllib = None      # will produce a clear error in load_config()
 
-__version__ = '0.3.0'
+__version__ = '0.4.0'
 
 # Module-level logger. Level starts at WARNING (quiet by default); Main() raises
 # it to INFO when --verbose is given so platform/sync messages become visible.
@@ -106,14 +98,13 @@ OLD_CONFIGFILE = os.path.join(_CONFIG_DIR, "config.txt")    # legacy single-line
 #   TRIGGERFILE           - path to the hidden trigger file (.cb-daemon-trigger)
 global CLIPBOARDFILE, INTERNAL_TRIGGER_STAT, LAST_CLIPBOARD_DATA, TRIGGERFILE
 
-# ### ADDED: UI - flags set by command-line options (see parse_args).
+# Flags set by command-line options (see parse_args).
 UI_MODE = False        # True when --ui is given: show the ncurses panel
 START_PAUSED = False   # True when --start-paused is given: begin paused
 
 
-# ### ADDED: UI -----------------------------------------------------------
-# Error-reporting shim. In headless mode error text is printed to stderr as
-# before. In UI mode we must NOT print() - that would scribble over the curses
+# Error-reporting shim. In headless mode error text is printed to stderr.
+# In UI mode we must NOT print() - that would scribble over the curses
 # screen - so Main() swaps this out for a function that records the message
 # into the Status panel instead. The clipboard backends call REPORT_ERROR()
 # rather than print() so they work in both modes unchanged.
@@ -121,7 +112,6 @@ def _default_report_error(msg):
     logger.warning('%s', msg)
 
 REPORT_ERROR = _default_report_error
-# ### END ADDED: UI -------------------------------------------------------
 
 
 # =============================================================================
@@ -129,18 +119,20 @@ REPORT_ERROR = _default_report_error
 # =============================================================================
 # Config lives at ~/.config/cbdaemon/config.toml.
 # Keys and defaults:
-#   clipboard_file   = ""          # path to the shared clipboard file (required)
-#   confirm_on_start = true        # show path + press-Enter nag on every start
-#   max_clipboard_mb = 5           # refuse content larger than this many MB
+#   clipboard_dir    = ""   # path to the shared folder — cbdaemon creates the
+#                           # relay files inside it automatically (no filename
+#                           # needed; avoids Windows hidden-extension confusion).
+#   confirm_on_start = true # show path + press-Enter nag on every start
+#   max_clipboard_mb = 5    # refuse content larger than this many MB
 #
-# On first run the user is prompted for clipboard_file and config.toml is
-# created.  If the old config.txt exists it is migrated automatically.
+# On first run the user is prompted for clipboard_dir and config.toml is
+# created.  Old config.txt and old clipboard_file keys are migrated automatically.
 #
 # Python 3.11+ tomllib is used for parsing (read-only).  Writing is done by a
 # minimal hand-rolled serialiser since our schema is trivially simple.
 
 _DEFAULTS = {
-    'clipboard_file':   '',
+    'clipboard_dir':    '',
     'confirm_on_start': True,
     'max_clipboard_mb': 5,
 }
@@ -149,8 +141,8 @@ _DEFAULTS = {
 def _write_toml(cfg: dict) -> None:
     """Serialise cfg to config.toml atomically."""
     lines = [
-        "# cbdaemon configuration — https://github.com/Whonix/cbdaemon\n",
-        "# Edit this file or use:  cbdaemon --set <path>\n",
+        "# cbdaemon configuration — https://github.com/0xbffff600/cbdaemon\n",
+        "# Edit this file or use:  cbdaemon --set <shared-folder-path>\n",
         "\n",
     ]
     for key, val in cfg.items():
@@ -195,6 +187,12 @@ def load_config() -> dict:
     for key in _DEFAULTS:
         if key in parsed:
             cfg[key] = parsed[key]
+    # Migrate old clipboard_file key: extract the parent directory.
+    if not cfg['clipboard_dir'] and 'clipboard_file' in parsed:
+        old_path = parsed['clipboard_file'].strip()
+        if old_path:
+            cfg['clipboard_dir'] = os.path.dirname(os.path.abspath(old_path))
+            logger.info("Migrated clipboard_file → clipboard_dir: %s", cfg['clipboard_dir'])
     return cfg
 
 
@@ -209,29 +207,34 @@ def save_config(cfg: dict) -> None:
 
 def migrate_old_config() -> str:
     """
-    If config.txt exists and config.toml does not, read the clipboard path
-    from config.txt and return it so Main() can fold it into a fresh config.toml.
+    If config.txt exists and config.toml does not, read the old clipboard file
+    path from config.txt, extract its parent directory, and return that so
+    Main() can write a fresh config.toml with clipboard_dir set correctly.
     Returns '' if there is nothing to migrate.
     """
     if os.path.exists(CONFIGFILE) or not os.path.exists(OLD_CONFIGFILE):
         return ''
     try:
         with open(OLD_CONFIGFILE, 'r', encoding='utf-8') as f:
-            return f.readline().strip()
+            old_path = f.readline().strip()
+        if old_path:
+            return os.path.dirname(os.path.abspath(old_path))
+        return ''
     except OSError:
         return ''
 
 
-def confirm_startup(clipboard_file: str, confirm: bool) -> None:
+def confirm_startup(clip_dir: str, clipboard_file: str, confirm: bool) -> None:
     """
-    If confirm is True, print the active clipboard path and wait for the user
-    to press Enter before starting.  Ctrl-C exits cleanly.
-    Set confirm_on_start = false in config.toml to skip this for autostart use.
+    If confirm is True, print the active config and wait for the user to press
+    Enter before starting.  Ctrl-C exits cleanly.
+    Set confirm_on_start = false in config.toml to skip for autostart use.
     """
     if not confirm:
         return
     print(f"cbdaemon v{__version__}")
-    print(f"  Clipboard file : {clipboard_file}")
+    print(f"  Shared folder  : {clip_dir}")
+    print(f"  Relay file     : {clipboard_file}")
     print(f"  Config         : {CONFIGFILE}")
     print("  (Set confirm_on_start = false in config to skip this prompt)")
     try:
@@ -241,41 +244,40 @@ def confirm_startup(clipboard_file: str, confirm: bool) -> None:
         sys.exit(0)
 
 
-def validate_clipboard_path():
-    # Called after CLIPBOARDFILE is populated. Checks that:
-    #   1. the path is not a directory (common misconfiguration)
-    #   2. the parent directory exists
-    #   3. the parent directory is writable
-    # Exits with a helpful message on any failure.
-    if os.path.isdir(CLIPBOARDFILE):
+def validate_clipboard_dir(clip_dir: str):
+    # Called at startup to verify the shared folder is usable.
+    # Checks that the path exists, is a directory, and is writable.
+    if not os.path.exists(clip_dir):
         logger.error(
-            "Clipboard path '%s' is a directory, not a file. "
-            "Update your config with:  cbdaemon --set <file_path>",
-            CLIPBOARDFILE,
+            "Shared folder '%s' does not exist or is not mounted. "
+            "Update your config with:  cbdaemon --set <folder_path>",
+            clip_dir,
         )
         sys.exit(1)
 
-    clip_dir = os.path.dirname(os.path.abspath(CLIPBOARDFILE))
     if not os.path.isdir(clip_dir):
         logger.error(
-            "Clipboard directory '%s' does not exist. "
-            "Create it or update your config with:  cbdaemon --set <file_path>",
+            "'%s' is a file, not a directory. "
+            "Update your config with:  cbdaemon --set <folder_path>",
             clip_dir,
         )
         sys.exit(1)
 
     if not os.access(clip_dir, os.W_OK):
-        logger.error("Clipboard directory '%s' is not writable.", clip_dir)
+        logger.error("Shared folder '%s' is not writable.", clip_dir)
         sys.exit(1)
 
 
-def harden_file_permissions():
+def set_relay_file_permissions():
     # Ensure the clipboard file has mode 0644 if we own it.
     # 0644 is intentional: both machines access the file across a VM shared
     # folder where UID mapping makes 0600 unreadable to the other side.
     # The security boundary is the shared folder location (should be
     # encrypted or RAM-backed), not the file permissions within it.
-    # Skip silently if we don't own the file.
+    # Skip entirely on Windows — os.geteuid() does not exist and chmod has
+    # no meaningful effect on shared folder files there.
+    if sys.platform == 'win32':
+        return
     if not os.path.exists(CLIPBOARDFILE):
         return
     try:
@@ -329,8 +331,8 @@ def parse_args():
         ),
     )
     parser.add_argument(
-        '--set', metavar='FILE', dest='set_clipboard',
-        help='save FILE as the shared clipboard path in config, then start',
+        '--set', metavar='DIR', dest='set_clipboard',
+        help='save DIR as the shared folder path in config, then start',
     )
     parser.add_argument(
         '--ui', action='store_true',
@@ -404,17 +406,19 @@ def content_hash(text: str) -> str:
 def check_triggerfile():
     global TRIGGERFILE
     # The trigger file lives in the SAME folder as the clipboard file,
-    # named ".cb-daemon-trigger" (hidden file because of the leading dot).
-    TRIGGERFILE = os.path.dirname(CLIPBOARDFILE) + "/.cb-daemon-trigger"
+    # named ".cb-daemon-trigger" (hidden file on Unix; just a regular file
+    # on Windows since the leading dot has no special meaning there).
+    TRIGGERFILE = os.path.join(os.path.dirname(CLIPBOARDFILE), ".cb-daemon-trigger")
 
     # If it doesn't exist yet, create it with the hash of empty string ("").
     # Both sides initialise to the same value so no spurious sync fires on
     # a fresh start where neither side has copied anything yet.
     if not os.path.exists(TRIGGERFILE):
         atomic_write(TRIGGERFILE, content_hash(""), mode=0o644)
-    else:
+    elif sys.platform != 'win32':
         # Ensure an existing trigger file is world-readable so the other
         # machine can read it across a shared-folder ownership boundary.
+        # Skipped on Windows where chmod has no meaningful effect.
         try:
             os.chmod(TRIGGERFILE, 0o644)
         except OSError:
@@ -612,9 +616,8 @@ class TriggerWatcher:
 # These two functions are called over and over in the main loop. Together they
 # keep the local clipboard and the shared file in sync in both directions.
 #
-# ### ADDED: UI - each now RETURNS the number of characters it synced (or None
-# if nothing happened) so the status panel can show activity. Headless mode
-# simply ignores the return value, so its behaviour is unchanged.
+# Both functions return the number of bytes synced (or None if nothing happened)
+# so the --ui status panel can show activity. Headless mode ignores the return value.
 
 def poll_local(paste):
     # "Did the user copy something new on THIS machine?"
@@ -676,8 +679,6 @@ def poll_external(copy):
     # If the trigger value on disk differs from our own remembered value,
     # the other side changed it -> there's new clipboard text to pick up.
     if triggerstat != INTERNAL_TRIGGER_STAT:
-        INTERNAL_TRIGGER_STAT = triggerstat   # sync our remembered value
-
         try:
             # Read the new text out of the shared file...
             with open(CLIPBOARDFILE, 'r', encoding='utf-8') as file:
@@ -692,15 +693,22 @@ def poll_external(copy):
                 f"Incoming clipboard content ({nbytes} bytes) exceeds the "
                 f"{MAX_CLIPBOARD_BYTES // 1024 // 1024} MB cap — not applied."
             )
+            # Advance trigger stat so we don't log this warning every cycle,
+            # but do NOT update LAST_CLIPBOARD_DATA (content was not applied).
+            INTERNAL_TRIGGER_STAT = triggerstat
             return None
 
-        LAST_CLIPBOARD_DATA = data   # remember it so poll_local won't echo it back
-
         try:
-            # ...and place it onto THIS machine's local clipboard.
+            # Place the text onto THIS machine's local clipboard.
+            # State is advanced ONLY after this succeeds — if copy() raises,
+            # INTERNAL_TRIGGER_STAT stays stale so the next cycle retries.
             copy(data)
         except Exception as e:
             raise OSError(f"Could not write to local clipboard: {e}") from e
+
+        # copy() succeeded — now safe to advance internal state.
+        INTERNAL_TRIGGER_STAT = triggerstat
+        LAST_CLIPBOARD_DATA = data   # so poll_local won't echo it back
 
         return nbytes   # report how much we received (for the UI)
     return None             # nothing new from the other side
@@ -710,25 +718,77 @@ def poll_external(copy):
 # TOOL PRESENCE CHECK
 # =============================================================================
 
+def _is_whonix() -> bool:
+    """Return True if we appear to be running inside a Whonix guest."""
+    return (
+        os.path.exists('/etc/whonix_version') or
+        os.path.isdir('/usr/share/whonix')
+    )
+
+
+def _can_sudo() -> bool:
+    """
+    Return True if the current user can run sudo without a password right now.
+    Uses 'sudo -n true' (non-interactive) — zero exit = sudo works, non-zero
+    means either a password is required or the account has no sudo rights at all
+    (the case for Whonix 18's default 'user' account in split user mode).
+    """
+    try:
+        result = subprocess.run(
+            ['sudo', '-n', 'true'],
+            capture_output=True,
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def _missing_tool_message(package: str, tools: list) -> str:
+    """
+    Build an install-instructions string appropriate for this environment.
+    On Whonix 18 with split user mode (no sudo), direct the user to reboot
+    into the sysmaint session instead of giving a sudo command they cannot use.
+    """
+    tool_list = ', '.join(tools)
+
+    if _is_whonix() and not _can_sudo():
+        return (
+            f"Required tool(s) not found: {tool_list}\n\n"
+            f"This looks like a Whonix 18 system running in the default 'user'\n"
+            f"session, which does not have sudo access.\n\n"
+            f"To install '{package}':\n"
+            f"  1. Reboot and select 'sysmaint' from the GRUB boot menu\n"
+            f"  2. Run:  sudo apt install {package}\n"
+            f"  3. Reboot back into the normal desktop session\n\n"
+            f"More info: https://www.whonix.org/wiki/Sysmaint"
+        )
+
+    return (
+        f"Required tool(s) not found: {tool_list}\n"
+        f"Install with:  sudo apt install {package}"
+    )
+
+
 def check_required_tools(session_type):
     # Verify the external clipboard tools are installed before we try to use
-    # them, so the user gets "please install wl-clipboard" instead of a cryptic
+    # them, so the user gets a clear install message instead of a cryptic
     # CalledProcessError deep inside the polling loop.
     if session_type == "wayland":
         missing = [t for t in ('wl-copy', 'wl-paste') if not shutil.which(t)]
         if missing:
-            logger.error(
-                "Required tool(s) not found: %s\n"
-                "Install on Debian/Whonix with:  sudo apt install wl-clipboard",
-                ', '.join(missing),
+            print(_missing_tool_message('wl-clipboard', missing), file=sys.stderr)
+            sys.exit(1)
+    elif session_type == "windows":
+        if not shutil.which('powershell'):
+            print(
+                "PowerShell ('powershell') not found in PATH.\n"
+                "cbdaemon requires PowerShell for clipboard access on Windows.",
+                file=sys.stderr,
             )
             sys.exit(1)
     elif sys.platform != "darwin":  # X11
         if not shutil.which('xclip'):
-            logger.error(
-                "Required tool 'xclip' not found.\n"
-                "Install on Debian/Ubuntu with:  sudo apt install xclip",
-            )
+            print(_missing_tool_message('xclip', ['xclip']), file=sys.stderr)
             sys.exit(1)
 
 
@@ -766,12 +826,13 @@ def init_cl_functions(session_type):
 
         def wlcopy(text: str) -> None:
             # Pipe 'text' into wl-copy to put it on the clipboard.
+            # Raises OSError on failure so poll_external can detect it and
+            # avoid advancing internal state (preventing a missed sync).
             try:
                 subprocess.run(['wl-copy', '-t', 'text/plain'],
                                input=text.encode(), check=True)
             except subprocess.CalledProcessError as e:
-                # REPORT_ERROR instead of print() so it is UI-safe (see top).
-                REPORT_ERROR(f"Error copying text to clipboard: {e}")
+                raise OSError(f"wl-copy failed: {e}") from e
 
         def wlpaste():
             # Check what MIME types are on the clipboard before reading.
@@ -801,7 +862,9 @@ def init_cl_functions(session_type):
                     ['wl-paste', '-t', 'text/plain'],
                     capture_output=True, text=True, check=True,
                 )
-                return result.stdout.strip()
+                # Return stdout exactly as-is. wl-paste does not append a
+                # synthetic newline; the content is verbatim clipboard data.
+                return result.stdout
             except subprocess.CalledProcessError as e:
                 stderr_text = (e.stderr or "").lower()
                 if "nothing is copied" not in stderr_text:
@@ -810,15 +873,67 @@ def init_cl_functions(session_type):
 
         return wlcopy, wlpaste
 
+    elif session_type == "windows":
+        # Windows host: use PowerShell Get-Clipboard / Set-Clipboard.
+        # No extra packages required — PowerShell ships with Windows 5+.
+        logger.info("Windows detected.")
+
+        def win_copy(text: str) -> None:
+            # Read from stdin inside PowerShell to avoid any shell-injection
+            # risk and to handle arbitrary Unicode content safely.
+            # Raises OSError on failure so poll_external can detect it.
+            try:
+                subprocess.run(
+                    ['powershell', '-NoProfile', '-Command',
+                     'Set-Clipboard -Value ([Console]::In.ReadToEnd())'],
+                    input=text, text=True, encoding='utf-8', check=True,
+                )
+            except subprocess.CalledProcessError as e:
+                raise OSError(f"PowerShell Set-Clipboard failed: {e}") from e
+
+        def win_paste():
+            # Set UTF-8 output encoding explicitly so non-ASCII content
+            # round-trips correctly regardless of the system code page.
+            # PowerShell appends a trailing newline to stdout; strip it.
+            try:
+                result = subprocess.run(
+                    ['powershell', '-NoProfile', '-Command',
+                     '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;'
+                     ' Get-Clipboard'],
+                    capture_output=True, encoding='utf-8', check=True,
+                )
+            except subprocess.CalledProcessError as e:
+                REPORT_ERROR(f"PowerShell Get-Clipboard failed: {e}")
+                return ""
+            text = result.stdout
+            if not text:
+                return ""
+            # PowerShell always appends a trailing newline to stdout output;
+            # strip exactly one trailing newline that is not clipboard content.
+            if text.endswith('\r\n'):
+                text = text[:-2]
+            elif text.endswith('\n'):
+                text = text[:-1]
+            raw = text.encode('utf-8', errors='replace')
+            decoded = _try_decode_utf8(raw)
+            if decoded is None:
+                logger.debug("Clipboard has non-text content (Windows) — skipping.")
+                return None
+            return decoded
+
+        return win_copy, win_paste
+
     elif sys.platform == "darwin":
         # macOS: pbcopy and pbpaste are built-in system tools; no extra packages.
         logger.info("macOS detected.")
 
         def pbcopy(text: str) -> None:
+            # Raises OSError on failure so poll_external can detect it and
+            # avoid advancing internal state (preventing a missed sync).
             try:
                 subprocess.run(['pbcopy'], input=text.encode('utf-8'), check=True)
             except subprocess.CalledProcessError as e:
-                REPORT_ERROR(f"Error copying text to clipboard: {e}")
+                raise OSError(f"pbcopy failed: {e}") from e
 
         def pbpaste():
             try:
@@ -839,13 +954,15 @@ def init_cl_functions(session_type):
         logger.info("X11 detected.")
 
         def xclip_copy(text: str) -> None:
+            # Raises OSError on failure so poll_external can detect it and
+            # avoid advancing internal state (preventing a missed sync).
             try:
                 subprocess.run(
                     ['xclip', '-selection', 'clipboard', '-i'],
                     input=text.encode('utf-8'), check=True,
                 )
             except subprocess.CalledProcessError as e:
-                REPORT_ERROR(f"Error copying text to clipboard: {e}")
+                raise OSError(f"xclip failed: {e}") from e
 
         def xclip_paste():
             try:
@@ -867,8 +984,10 @@ def init_cl_functions(session_type):
         return xclip_copy, xclip_paste
 
 
-# ### ADDED: UI ===============================================================
-# Everything in this block supports the optional --ui status panel. None of it
+# =============================================================================
+# NCURSES STATUS PANEL  (--ui mode)
+# =============================================================================
+# Everything below supports the optional ncurses status panel. None of it
 # runs in headless mode.
 
 class Status:
@@ -990,7 +1109,18 @@ def sync_worker(copy, paste, status, pause_event, stop_event, watcher):
 def run_curses_ui(status, pause_event, stop_event):
     # Draw the panel and handle key presses. Uses curses, which is in the
     # Python standard library on Linux and macOS - no extra packages needed.
-    import curses   # imported lazily so headless mode never requires it
+    # Not supported on Windows — headless mode works fine there.
+    try:
+        import curses   # imported lazily so headless mode never requires it
+    except ImportError:
+        # curses is not bundled with Python on Windows — install the port:
+        print(
+            "The --ui panel requires the 'curses' module.\n"
+            "On Windows, install it with:  pip install windows-curses\n"
+            "Then re-run cbdaemon --ui.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     def _draw(stdscr):
         live = not pause_event.is_set()
@@ -1068,7 +1198,6 @@ def run_curses_ui(status, pause_event, stop_event):
         stop_event.set()          # tell the worker thread to finish
 
     curses.wrapper(_ui)           # wrapper sets up/tears down the terminal safely
-# ### END ADDED: UI ===========================================================
 
 
 # =============================================================================
@@ -1084,6 +1213,16 @@ def Main():
     if args.verbose:
         logging.getLogger().setLevel(logging.INFO)
 
+    # Detect session type and check required tools BEFORE prompting for config.
+    # On Whonix 18 the default user account cannot install packages, so we want
+    # to surface the missing-tool error (with sysmaint instructions) immediately
+    # rather than after the user has gone through the setup prompts.
+    if sys.platform == 'win32':
+        session_type = 'windows'
+    else:
+        session_type = os.environ.get("XDG_SESSION_TYPE")
+    check_required_tools(session_type)
+
     # Migrate from legacy config.txt if needed.
     migrated_path = migrate_old_config()
 
@@ -1091,48 +1230,57 @@ def Main():
     cfg = load_config()
 
     if migrated_path:
-        cfg['clipboard_file'] = migrated_path
+        cfg['clipboard_dir'] = migrated_path
         save_config(cfg)
-        print(f"Migrated clipboard path from config.txt → config.toml")
+        print(f"Migrated shared folder path from config.txt → config.toml")
         print(f"You can remove the old file: {OLD_CONFIGFILE}")
 
-    # --set overrides clipboard_file and saves immediately.
+    # --set overrides clipboard_dir and saves immediately.
     if args.set_clipboard:
-        cfg['clipboard_file'] = args.set_clipboard
+        cfg['clipboard_dir'] = args.set_clipboard
         save_config(cfg)
-        print(f"Clipboard file set to: {args.set_clipboard}")
+        print(f"Shared folder set to: {args.set_clipboard}")
 
     # Apply max_clipboard_mb from config.
     MAX_CLIPBOARD_BYTES = cfg['max_clipboard_mb'] * 1024 * 1024
 
-    # If no clipboard file is configured, prompt interactively.
-    if not cfg['clipboard_file']:
-        print("No clipboard file configured.")
+    # If no shared folder is configured, prompt interactively.
+    if not cfg['clipboard_dir']:
+        print("No shared folder configured.")
+        print()
+        if sys.platform == 'win32':
+            print("  Enter the path to your VirtualBox shared folder.")
+            print("  Example:  V:\\  or  \\\\vboxsrv\\shared")
+        else:
+            print("  Enter the path to your shared folder.")
+            print("  Example:  /mnt/shared")
+        print()
+        print("  cbdaemon will create its relay files inside that folder")
+        print("  automatically — you do not need to create any files.")
+        print()
         try:
-            prompt = input("Enter the shared clipboard file path:\n> ").strip()
+            prompt = input("Shared folder path:\n> ").strip()
         except (KeyboardInterrupt, EOFError):
             print("\nCancelled.")
             sys.exit(0)
         if not prompt:
             logger.error("No path entered. Exiting.")
             sys.exit(1)
-        if os.path.isdir(prompt):
-            logger.error("'%s' is a directory, not a file path. Exiting.", prompt)
-            sys.exit(1)
-        cfg['clipboard_file'] = prompt
+        cfg['clipboard_dir'] = prompt
         save_config(cfg)
 
-    CLIPBOARDFILE = cfg['clipboard_file']
+    clip_dir   = os.path.normpath(cfg['clipboard_dir'])
+    CLIPBOARDFILE = os.path.join(clip_dir, "clipboard")
 
-    # Startup confirmation nag — shows the active path and waits for Enter.
+    # Startup confirmation nag — shows the active config and waits for Enter.
     # Skipped when confirm_on_start = false (set this for systemd/autostart).
-    confirm_startup(CLIPBOARDFILE, cfg['confirm_on_start'])
+    confirm_startup(clip_dir, CLIPBOARDFILE, cfg['confirm_on_start'])
 
-    # Validate the clipboard path: not a directory, parent dir exists + writable.
-    validate_clipboard_path()
+    # Validate the shared folder: must exist, be a directory, and be writable.
+    validate_clipboard_dir(clip_dir)
 
-    # Enforce 0600 on the clipboard file if it already exists from a prior run.
-    harden_file_permissions()
+    # Set relay file to 0644 if we own it (cross-VM shared folder compatibility).
+    set_relay_file_permissions()
 
     # Make sure the trigger file exists (create + initialize to 0 if needed).
     check_triggerfile()
@@ -1144,14 +1292,8 @@ def Main():
         logger.error("Startup error reading trigger file: %s", e)
         sys.exit(1)
 
-    # Determine the session type once and reuse it for both the tool check and
-    # backend selection. os.environ.get("XDG_SESSION_TYPE") → "wayland"/"x11"/None
-    session_type = os.environ.get("XDG_SESSION_TYPE")
-
-    # Verify required external tools are installed before entering the poll loop.
-    check_required_tools(session_type)
-
     # Pick the correct copy/paste functions for this machine's environment.
+    # session_type was determined at the top of Main() before config loading.
     copy, paste = init_cl_functions(session_type)
 
     # Record the clipboard's current contents so we have a baseline to compare
