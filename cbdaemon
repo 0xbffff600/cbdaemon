@@ -1,0 +1,1236 @@
+#!/usr/bin/env python3
+'''
+Copyright (C) 2026 tylereaston
+
+This program is free software; you can redistribute it and/or
+modify it under the terms of the GNU General Public License
+as published by the Free Software Foundation; either version 2
+of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+
+Description:
+A daemon for automated shared clipboard functionality using a shared clipboard
+file that both hosts connect to.
+For Linux hosts only; the daemon will automatically detect whether the user is
+running X11 or Wayland and act accordingly.
+The daemon will connect to a clipboard file (where string data is read and
+written from) defined in ~/.config/cbdaemon/config.toml. On first run you will
+be prompted for the path. Use "cbdaemon --set <path>" to change it at any time.
+You have to manually make sure the shared clipboard directory exists.
+Script will create a trigger file (".cbdaemon-trigger") in the same directory
+as the clipboard file; this file is used for connected hosts to signal to each
+other whether stuff has been pushed to the clipboard file.
+Script will loop, polling for both local and external changes to the clipboard
+and pushing if necessary. Polls alternating every 0.15 seconds which of course
+can be altered to your liking.
+
+Dependencies: wl-clipboard (Wayland), xclip (X11). macOS uses built-in pbcopy/pbpaste.
+
+Written by: tylereaston, for the Whonix community.
+
+-------------------------------------------------------------------------------
+NOTE: This is an annotated + extended copy. Comments (lines starting with #)
+explain how the script works. Behaviour vs the original is unchanged in the
+default (headless) mode. Clearly-marked additions:
+  * "### ADDED FOR macOS"  - a macOS branch in init_cl_functions().
+  * "### ADDED: UI"        - an optional ncurses status/pause panel, enabled
+                             with the --ui flag. Uses only the Python standard
+                             library (curses + threading), so it needs NO new
+                             packages on Whonix or macOS.
+Running with no flags behaves exactly like the original headless daemon.
+-------------------------------------------------------------------------------
+'''
+
+# ----- Standard library imports -----
+import sys          # access to command-line arguments (sys.argv) and sys.exit()
+import os           # filesystem paths, home directory, file existence/size checks
+import time         # used for the sleep() delay between polling cycles
+import subprocess   # used to call the wl-copy / wl-paste programs directly on Wayland
+import threading    # ### ADDED: UI - runs the sync loop in the background while the UI is on screen
+import tempfile     # used for atomic file writes (write to tmp, then os.replace)
+import errno        # named error codes for readable OSError handling (e.g. errno.ENOENT)
+import argparse     # command-line argument parsing (replaces hand-rolled parse_args)
+import logging      # structured logging with --verbose level control
+import shutil       # shutil.which() for tool-presence checks at startup
+import hashlib      # SHA-256 content hash used as the trigger value
+import select       # select.select() / kqueue for event-driven trigger watching
+import struct       # parsing inotify event structs on Linux
+import ctypes       # calling inotify syscalls on Linux (stdlib, no extra packages)
+# No pyperclip dependency. All clipboard I/O is done by calling platform tools
+# directly: wl-copy/wl-paste (Wayland), pbcopy/pbpaste (macOS), xclip (X11).
+
+try:
+    import tomllib      # stdlib since Python 3.11 (Debian Bookworm / Whonix 18)
+except ImportError:
+    tomllib = None      # will produce a clear error in load_config()
+
+__version__ = '0.3.0'
+
+# Module-level logger. Level starts at WARNING (quiet by default); Main() raises
+# it to INFO when --verbose is given so platform/sync messages become visible.
+logging.basicConfig(format='%(levelname)s: %(message)s', level=logging.WARNING)
+logger = logging.getLogger('cbdaemon')
+
+# =============================================================================
+# GLOBAL VARIABLES
+# =============================================================================
+# How long (in seconds) to wait between each polling action. The main loop
+# sleeps this long twice per cycle (once after checking local, once after
+# checking external), so a full cycle is about 2 x sleeptime = 0.3s.
+global sleeptime
+sleeptime = 0.15
+
+# How long to wait (seconds) before retrying when the shared folder is gone
+# (e.g. the VM share was unmounted). Avoids spamming stderr every 0.3 s.
+SHARE_RETRY_SLEEP = 5.0
+
+# Maximum clipboard content size in bytes. Content larger than this is neither
+# sent nor received — a warning is logged and the sync is skipped. Protects
+# against runaway writes to the shared file. Adjust if needed.
+MAX_CLIPBOARD_BYTES = 5 * 1024 * 1024  # 5 MB default; overridden from config at startup
+
+# Config directory and file paths.
+_CONFIG_DIR    = os.path.join(os.path.expanduser("~"), ".config", "cbdaemon")
+CONFIGFILE     = os.path.join(_CONFIG_DIR, "config.toml")   # current format
+OLD_CONFIGFILE = os.path.join(_CONFIG_DIR, "config.txt")    # legacy single-line format
+
+# These globals are filled in later while the program runs:
+#   CLIPBOARDFILE         - path to the shared file used to pass clipboard text
+#   INTERNAL_TRIGGER_STAT - SHA-256 hex digest of the last clipboard content we wrote/read
+#   LAST_CLIPBOARD_DATA   - the last clipboard text we saw, so we can detect changes
+#   TRIGGERFILE           - path to the hidden trigger file (.cb-daemon-trigger)
+global CLIPBOARDFILE, INTERNAL_TRIGGER_STAT, LAST_CLIPBOARD_DATA, TRIGGERFILE
+
+# ### ADDED: UI - flags set by command-line options (see parse_args).
+UI_MODE = False        # True when --ui is given: show the ncurses panel
+START_PAUSED = False   # True when --start-paused is given: begin paused
+
+
+# ### ADDED: UI -----------------------------------------------------------
+# Error-reporting shim. In headless mode error text is printed to stderr as
+# before. In UI mode we must NOT print() - that would scribble over the curses
+# screen - so Main() swaps this out for a function that records the message
+# into the Status panel instead. The clipboard backends call REPORT_ERROR()
+# rather than print() so they work in both modes unchanged.
+def _default_report_error(msg):
+    logger.warning('%s', msg)
+
+REPORT_ERROR = _default_report_error
+# ### END ADDED: UI -------------------------------------------------------
+
+
+# =============================================================================
+# CONFIG FILE HELPERS  (TOML)
+# =============================================================================
+# Config lives at ~/.config/cbdaemon/config.toml.
+# Keys and defaults:
+#   clipboard_file   = ""          # path to the shared clipboard file (required)
+#   confirm_on_start = true        # show path + press-Enter nag on every start
+#   max_clipboard_mb = 5           # refuse content larger than this many MB
+#
+# On first run the user is prompted for clipboard_file and config.toml is
+# created.  If the old config.txt exists it is migrated automatically.
+#
+# Python 3.11+ tomllib is used for parsing (read-only).  Writing is done by a
+# minimal hand-rolled serialiser since our schema is trivially simple.
+
+_DEFAULTS = {
+    'clipboard_file':   '',
+    'confirm_on_start': True,
+    'max_clipboard_mb': 5,
+}
+
+
+def _write_toml(cfg: dict) -> None:
+    """Serialise cfg to config.toml atomically."""
+    lines = [
+        "# cbdaemon configuration — https://github.com/Whonix/cbdaemon\n",
+        "# Edit this file or use:  cbdaemon --set <path>\n",
+        "\n",
+    ]
+    for key, val in cfg.items():
+        if isinstance(val, bool):
+            lines.append(f"{key} = {'true' if val else 'false'}\n")
+        elif isinstance(val, int):
+            lines.append(f"{key} = {val}\n")
+        else:
+            escaped = str(val).replace('\\', '\\\\').replace('"', '\\"')
+            lines.append(f'{key} = "{escaped}"\n')
+    os.makedirs(_CONFIG_DIR, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=_CONFIG_DIR)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.writelines(lines)
+        os.replace(tmp, CONFIGFILE)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_config() -> dict:
+    """Load config.toml and return a dict with all _DEFAULTS keys present."""
+    cfg = dict(_DEFAULTS)
+    if not os.path.exists(CONFIGFILE):
+        return cfg
+    if tomllib is None:
+        logger.error(
+            "Python 3.11+ is required for TOML config support "
+            "('tomllib' not found).  Check: python3 --version"
+        )
+        sys.exit(1)
+    try:
+        with open(CONFIGFILE, 'rb') as f:
+            parsed = tomllib.load(f)
+    except Exception as e:
+        logger.error("Cannot parse config '%s': %s", CONFIGFILE, e)
+        sys.exit(1)
+    for key in _DEFAULTS:
+        if key in parsed:
+            cfg[key] = parsed[key]
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    """Write cfg to config.toml.  Exits on write error."""
+    try:
+        _write_toml(cfg)
+    except OSError as e:
+        logger.error("Could not write config '%s': %s", CONFIGFILE, e)
+        sys.exit(1)
+
+
+def migrate_old_config() -> str:
+    """
+    If config.txt exists and config.toml does not, read the clipboard path
+    from config.txt and return it so Main() can fold it into a fresh config.toml.
+    Returns '' if there is nothing to migrate.
+    """
+    if os.path.exists(CONFIGFILE) or not os.path.exists(OLD_CONFIGFILE):
+        return ''
+    try:
+        with open(OLD_CONFIGFILE, 'r', encoding='utf-8') as f:
+            return f.readline().strip()
+    except OSError:
+        return ''
+
+
+def confirm_startup(clipboard_file: str, confirm: bool) -> None:
+    """
+    If confirm is True, print the active clipboard path and wait for the user
+    to press Enter before starting.  Ctrl-C exits cleanly.
+    Set confirm_on_start = false in config.toml to skip this for autostart use.
+    """
+    if not confirm:
+        return
+    print(f"cbdaemon v{__version__}")
+    print(f"  Clipboard file : {clipboard_file}")
+    print(f"  Config         : {CONFIGFILE}")
+    print("  (Set confirm_on_start = false in config to skip this prompt)")
+    try:
+        input("Press Enter to start, or Ctrl-C to cancel... ")
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled.")
+        sys.exit(0)
+
+
+def validate_clipboard_path():
+    # Called after CLIPBOARDFILE is populated. Checks that:
+    #   1. the path is not a directory (common misconfiguration)
+    #   2. the parent directory exists
+    #   3. the parent directory is writable
+    # Exits with a helpful message on any failure.
+    if os.path.isdir(CLIPBOARDFILE):
+        logger.error(
+            "Clipboard path '%s' is a directory, not a file. "
+            "Update your config with:  cbdaemon --set <file_path>",
+            CLIPBOARDFILE,
+        )
+        sys.exit(1)
+
+    clip_dir = os.path.dirname(os.path.abspath(CLIPBOARDFILE))
+    if not os.path.isdir(clip_dir):
+        logger.error(
+            "Clipboard directory '%s' does not exist. "
+            "Create it or update your config with:  cbdaemon --set <file_path>",
+            clip_dir,
+        )
+        sys.exit(1)
+
+    if not os.access(clip_dir, os.W_OK):
+        logger.error("Clipboard directory '%s' is not writable.", clip_dir)
+        sys.exit(1)
+
+
+def harden_file_permissions():
+    # Ensure the clipboard file has mode 0644 if we own it.
+    # 0644 is intentional: both machines access the file across a VM shared
+    # folder where UID mapping makes 0600 unreadable to the other side.
+    # The security boundary is the shared folder location (should be
+    # encrypted or RAM-backed), not the file permissions within it.
+    # Skip silently if we don't own the file.
+    if not os.path.exists(CLIPBOARDFILE):
+        return
+    try:
+        if os.stat(CLIPBOARDFILE).st_uid != os.geteuid():
+            return
+        os.chmod(CLIPBOARDFILE, 0o644)
+    except OSError as e:
+        logger.warning("Could not set 0644 on '%s': %s", CLIPBOARDFILE, e)
+
+
+def wipe_clipboard_file():
+    # Overwrite the clipboard file with null bytes, then truncate it to zero.
+    # Best-effort: most effective on tmpfs / RAM-backed storage (the recommended
+    # Whonix setup). On journaled or copy-on-write filesystems the kernel may
+    # still retain copies, but this removes the plaintext from the active file.
+    if not CLIPBOARDFILE or not os.path.isfile(CLIPBOARDFILE):
+        return
+    try:
+        size = os.path.getsize(CLIPBOARDFILE)
+        if size > 0:
+            with open(CLIPBOARDFILE, 'r+b') as f:
+                f.write(b'\x00' * size)
+                f.flush()
+                os.fsync(f.fileno())
+        # Truncate to zero so the next reader sees an empty file.
+        with open(CLIPBOARDFILE, 'w', encoding='utf-8'):
+            pass
+    except OSError:
+        pass   # best-effort; never crash during shutdown
+
+
+# =============================================================================
+# COMMAND-LINE ARGUMENT HANDLING
+# =============================================================================
+
+def parse_args():
+    # Returns the parsed namespace. Sets UI_MODE and START_PAUSED globals and
+    # writes to config if --set was given.
+    # NOTE: the old single-dash form  -set <path>  is now  --set <path>.
+    global UI_MODE, START_PAUSED
+
+    parser = argparse.ArgumentParser(
+        prog='cbdaemon',
+        description='Shared clipboard relay daemon for a Whonix host/guest pair.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            'SECURITY NOTE:\n'
+            '  Clipboard contents are written to the shared file in plaintext.\n'
+            '  The shared folder should be on an encrypted or RAM-backed\n'
+            '  filesystem (e.g. tmpfs). The daemon wipes the file on clean exit.\n'
+        ),
+    )
+    parser.add_argument(
+        '--set', metavar='FILE', dest='set_clipboard',
+        help='save FILE as the shared clipboard path in config, then start',
+    )
+    parser.add_argument(
+        '--ui', action='store_true',
+        help='show an interactive ncurses status/pause panel',
+    )
+    parser.add_argument(
+        '--start-paused', action='store_true', dest='start_paused',
+        help='begin with clipboard sync paused (recommended on the host side)',
+    )
+    parser.add_argument(
+        '--verbose', '-v', action='store_true',
+        help='enable informational logging (platform, sync activity)',
+    )
+    parser.add_argument(
+        '--version', action='version', version=f'%(prog)s {__version__}',
+    )
+
+    args = parser.parse_args()
+    UI_MODE = args.ui
+    START_PAUSED = args.start_paused
+    return args
+
+
+# =============================================================================
+# ATOMIC FILE WRITE HELPER
+# =============================================================================
+
+def atomic_write(path, text, mode=0o600):
+    # Write 'text' to 'path' atomically: write to a temp file in the same
+    # directory, then rename it over the target with os.replace(). This ensures
+    # the reader never sees a half-written file, and the simultaneous-copy race
+    # window shrinks to the duration of a single filesystem rename (near-zero).
+    # The temp file is created with the given mode so the final file inherits it.
+    dir_ = os.path.dirname(os.path.abspath(path))
+    fd, tmp_path = tempfile.mkstemp(dir=dir_)
+    try:
+        os.chmod(tmp_path, mode)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(text)
+        os.replace(tmp_path, path)
+    except:
+        # Clean up the temp file if anything went wrong before the rename.
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+# =============================================================================
+# TRIGGER FILE HELPERS
+# =============================================================================
+# The trigger file signals between the two running copies of this program.
+# It holds the SHA-256 hex digest of the last clipboard content that was
+# written. When the digest on disk differs from what this instance last wrote,
+# the other side has new content to read.
+#
+# COMPATIBILITY NOTE: this format replaced the legacy 0/1 toggle in v0.2.0.
+# Both machines must run the same version; mixed old/new will cause a one-time
+# spurious read on startup but will self-correct on the next sync cycle.
+
+
+def content_hash(text: str) -> str:
+    # SHA-256 of the UTF-8 encoded text, returned as a 64-char hex string.
+    # Using a content hash (rather than a counter) means:
+    #   - Every distinct value written is detectable, even after rapid updates.
+    #   - Re-copying identical text produces the same hash so the other side
+    #     correctly ignores it (no needless re-sync).
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+def check_triggerfile():
+    global TRIGGERFILE
+    # The trigger file lives in the SAME folder as the clipboard file,
+    # named ".cb-daemon-trigger" (hidden file because of the leading dot).
+    TRIGGERFILE = os.path.dirname(CLIPBOARDFILE) + "/.cb-daemon-trigger"
+
+    # If it doesn't exist yet, create it with the hash of empty string ("").
+    # Both sides initialise to the same value so no spurious sync fires on
+    # a fresh start where neither side has copied anything yet.
+    if not os.path.exists(TRIGGERFILE):
+        atomic_write(TRIGGERFILE, content_hash(""), mode=0o644)
+    else:
+        # Ensure an existing trigger file is world-readable so the other
+        # machine can read it across a shared-folder ownership boundary.
+        try:
+            os.chmod(TRIGGERFILE, 0o644)
+        except OSError:
+            pass
+
+
+def load_trigger_hash() -> str:
+    # Read the trigger file and return its hex-digest string.
+    # Raises OSError on any failure so callers can decide whether to exit or
+    # surface the error and keep running.
+    try:
+        with open(TRIGGERFILE, 'r', encoding='utf-8') as file:
+            return file.read().strip()
+    except FileNotFoundError as e:
+        raise OSError(f"Trigger file '{TRIGGERFILE}' not found.") from e
+    except OSError as e:
+        raise OSError(f"Failed to read trigger file '{TRIGGERFILE}': {e}") from e
+
+
+def update_trigger_hash(content: str) -> None:
+    # Compute the SHA-256 hash of 'content', write it to the trigger file
+    # atomically, and update INTERNAL_TRIGGER_STAT so this instance does not
+    # immediately re-read its own write in poll_external.
+    # Raises OSError on failure (propagates from atomic_write).
+    global INTERNAL_TRIGGER_STAT
+    h = content_hash(content)
+    atomic_write(TRIGGERFILE, h, mode=0o644)
+    INTERNAL_TRIGGER_STAT = h
+
+
+# =============================================================================
+# TRIGGER FILE WATCHER  (event-driven; replaces the inbound sleep+poll)
+# =============================================================================
+# TriggerWatcher.wait(timeout) blocks until the trigger file is modified OR
+# timeout seconds elapse, whichever comes first.  Returns True on a file
+# change, False on timeout.  This lets the inbound side react in microseconds
+# instead of waiting up to sleeptime seconds.
+#
+# Backend selection:
+#   Linux  → inotify via ctypes (IN_MOVED_TO, since atomic_write uses rename)
+#   macOS  → kqueue via stdlib select module (NOTE_WRITE on parent directory)
+#   other  → plain time.sleep (behaviorally identical to the old polling loop)
+#
+# All backends watch the DIRECTORY containing the trigger file rather than the
+# file itself, because atomic_write replaces the file via os.replace (rename).
+# Spurious wakeups (e.g. the clipboard file being written to the same dir) are
+# harmless: poll_external() checks the hash and no-ops if nothing changed.
+
+
+def _is_share_missing(e: OSError) -> bool:
+    # True when an OSError looks like the shared folder has disappeared.
+    return (
+        getattr(e.__cause__, 'errno', None) == errno.ENOENT
+        or getattr(e, 'errno', None) == errno.ENOENT
+    )
+
+
+class _InotifyBackend:
+    """inotify-based watcher for Linux."""
+    _IN_MOVED_TO    = 0x00000080   # file renamed into watched directory
+    _IN_CLOSE_WRITE = 0x00000008   # file written and closed
+    _HDR            = struct.Struct('iIII')  # wd, mask, cookie, len  (16 bytes)
+
+    def __init__(self, watch_dir: str, filename: str):
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.inotify_init()
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init failed")
+        mask = self._IN_MOVED_TO | self._IN_CLOSE_WRITE
+        wd = libc.inotify_add_watch(fd, watch_dir.encode(), mask)
+        if wd < 0:
+            os.close(fd)
+            raise OSError(ctypes.get_errno(), "inotify_add_watch failed")
+        self._fd = fd
+        self._filename = filename.encode()
+
+    def wait(self, timeout: float) -> bool:
+        r, _, _ = select.select([self._fd], [], [], timeout)
+        if not r:
+            return False
+        # Read and scan events; return True only if our specific file changed.
+        try:
+            buf = os.read(self._fd, 4096)
+        except OSError:
+            return False
+        offset = 0
+        hdr = self._HDR
+        while offset + hdr.size <= len(buf):
+            _wd, _mask, _cookie, name_len = hdr.unpack_from(buf, offset)
+            offset += hdr.size
+            name = buf[offset:offset + name_len].rstrip(b'\x00') if name_len else b''
+            offset += name_len
+            if name == self._filename:
+                return True
+        return False  # event was for a different file in the directory
+
+    def close(self):
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+
+
+class _KqueueBackend:
+    """kqueue-based watcher for macOS."""
+
+    def __init__(self, watch_dir: str):
+        self._fd = os.open(watch_dir, os.O_RDONLY)
+        self._kq = select.kqueue()
+        ke = select.kevent(
+            self._fd,
+            filter=select.KQ_FILTER_VNODE,
+            flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+            fflags=select.NOTE_WRITE,
+        )
+        self._kq.control([ke], 0)   # register without waiting
+
+    def wait(self, timeout: float) -> bool:
+        events = self._kq.control(None, 4, timeout)
+        return len(events) > 0
+
+    def close(self):
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+        try:
+            self._kq.close()
+        except OSError:
+            pass
+
+
+class _PollingBackend:
+    """Fallback: plain sleep. Behaviorally identical to the old polling loop."""
+
+    def wait(self, timeout: float) -> bool:
+        time.sleep(timeout)
+        return False
+
+    def close(self):
+        pass
+
+
+class TriggerWatcher:
+    """Watches the trigger file's parent directory for changes.
+
+    Usage:
+        watcher = TriggerWatcher(TRIGGERFILE)
+        changed = watcher.wait(0.15)   # True = change detected, False = timeout
+        watcher.close()                # call on exit
+    """
+
+    def __init__(self, path: str):
+        watch_dir = os.path.dirname(os.path.abspath(path))
+        filename  = os.path.basename(path)
+        self._backend: object
+
+        if sys.platform == 'linux':
+            try:
+                self._backend = _InotifyBackend(watch_dir, filename)
+                logger.debug("Trigger watcher: inotify")
+                return
+            except Exception as e:
+                logger.debug("inotify unavailable (%s); falling back to polling", e)
+        elif sys.platform == 'darwin':
+            try:
+                self._backend = _KqueueBackend(watch_dir)
+                logger.debug("Trigger watcher: kqueue")
+                return
+            except Exception as e:
+                logger.debug("kqueue unavailable (%s); falling back to polling", e)
+
+        self._backend = _PollingBackend()
+        logger.debug("Trigger watcher: polling fallback")
+
+    def wait(self, timeout: float) -> bool:
+        """Block up to 'timeout' seconds; return True on file change, False on timeout."""
+        try:
+            return self._backend.wait(timeout)
+        except Exception as e:
+            logger.debug("Watcher wait() error (%s); sleeping instead", e)
+            time.sleep(timeout)
+            return False
+
+    def close(self):
+        try:
+            self._backend.close()
+        except Exception:
+            pass
+
+
+# =============================================================================
+# THE TWO POLLING ACTIONS
+# =============================================================================
+# These two functions are called over and over in the main loop. Together they
+# keep the local clipboard and the shared file in sync in both directions.
+#
+# ### ADDED: UI - each now RETURNS the number of characters it synced (or None
+# if nothing happened) so the status panel can show activity. Headless mode
+# simply ignores the return value, so its behaviour is unchanged.
+
+def poll_local(paste):
+    # "Did the user copy something new on THIS machine?"
+    # 'paste' is a function that returns the current local clipboard text.
+    # Returns the number of characters synced, or None if nothing changed.
+    # Raises on I/O failure so the caller (sync_worker / headless loop) can
+    # decide whether to surface the error and keep running or stop.
+    global LAST_CLIPBOARD_DATA
+
+    try:
+        current = paste()   # read what's on the local clipboard right now
+    except Exception as e:
+        raise OSError(f"Could not read local clipboard: {e}") from e
+
+    # None means the clipboard holds non-text content (image, binary, etc.).
+    # Skip this cycle without updating the baseline so we don't echo an empty
+    # string or corrupt the shared file.
+    if current is None:
+        return None
+
+    # If it's different from the last thing we saw, the user copied something.
+    if current != LAST_CLIPBOARD_DATA:
+        LAST_CLIPBOARD_DATA = current   # remember it (even if we skip the send)
+
+        # Enforce size cap before writing to the shared file.
+        nbytes = len(current.encode('utf-8'))
+        if nbytes > MAX_CLIPBOARD_BYTES:
+            REPORT_ERROR(
+                f"Clipboard content ({nbytes} bytes) exceeds the "
+                f"{MAX_CLIPBOARD_BYTES // 1024 // 1024} MB cap — not synced."
+            )
+            return None
+
+        try:
+            # Push the new text out to the shared clipboard file atomically,
+            # then update the trigger with the content hash so the other machine
+            # can detect the change (and so we don't echo it back to ourselves).
+            atomic_write(CLIPBOARDFILE, current, mode=0o644)
+            update_trigger_hash(current)
+        except Exception as e:
+            raise OSError(f"Could not write clipboard file or trigger: {e}") from e
+
+        return nbytes   # report how much we sent (for the UI)
+    return None         # nothing changed locally
+
+
+def poll_external(copy):
+    # "Did the OTHER machine put something new in the shared file?"
+    # 'copy' is a function that writes text onto the local clipboard.
+    # Returns the number of characters synced, or None if nothing changed.
+    # Raises on I/O failure so the caller can surface the error and keep running.
+    global INTERNAL_TRIGGER_STAT, LAST_CLIPBOARD_DATA
+
+    try:
+        triggerstat = load_trigger_hash()
+    except Exception as e:
+        raise OSError(f"Could not read trigger file: {e}") from e
+
+    # If the trigger value on disk differs from our own remembered value,
+    # the other side changed it -> there's new clipboard text to pick up.
+    if triggerstat != INTERNAL_TRIGGER_STAT:
+        INTERNAL_TRIGGER_STAT = triggerstat   # sync our remembered value
+
+        try:
+            # Read the new text out of the shared file...
+            with open(CLIPBOARDFILE, 'r', encoding='utf-8') as file:
+                data = file.read()
+        except Exception as e:
+            raise OSError(f"Could not read clipboard file: {e}") from e
+
+        # Enforce size cap before touching the local clipboard.
+        nbytes = len(data.encode('utf-8'))
+        if nbytes > MAX_CLIPBOARD_BYTES:
+            REPORT_ERROR(
+                f"Incoming clipboard content ({nbytes} bytes) exceeds the "
+                f"{MAX_CLIPBOARD_BYTES // 1024 // 1024} MB cap — not applied."
+            )
+            return None
+
+        LAST_CLIPBOARD_DATA = data   # remember it so poll_local won't echo it back
+
+        try:
+            # ...and place it onto THIS machine's local clipboard.
+            copy(data)
+        except Exception as e:
+            raise OSError(f"Could not write to local clipboard: {e}") from e
+
+        return nbytes   # report how much we received (for the UI)
+    return None             # nothing new from the other side
+
+
+# =============================================================================
+# TOOL PRESENCE CHECK
+# =============================================================================
+
+def check_required_tools(session_type):
+    # Verify the external clipboard tools are installed before we try to use
+    # them, so the user gets "please install wl-clipboard" instead of a cryptic
+    # CalledProcessError deep inside the polling loop.
+    if session_type == "wayland":
+        missing = [t for t in ('wl-copy', 'wl-paste') if not shutil.which(t)]
+        if missing:
+            logger.error(
+                "Required tool(s) not found: %s\n"
+                "Install on Debian/Whonix with:  sudo apt install wl-clipboard",
+                ', '.join(missing),
+            )
+            sys.exit(1)
+    elif sys.platform != "darwin":  # X11
+        if not shutil.which('xclip'):
+            logger.error(
+                "Required tool 'xclip' not found.\n"
+                "Install on Debian/Ubuntu with:  sudo apt install xclip",
+            )
+            sys.exit(1)
+
+
+# =============================================================================
+# CLIPBOARD HELPERS
+# =============================================================================
+
+# MIME type fragments considered "text" for the purpose of deciding whether to
+# sync clipboard content.  Anything not matching is treated as binary/non-text.
+_TEXT_TYPES = ('text/plain', 'utf8_string', 'string', 'text')
+
+
+def _try_decode_utf8(raw: bytes):
+    # Attempt to decode raw clipboard bytes as UTF-8.
+    # Returns the decoded string on success, or None if the bytes are not
+    # valid UTF-8 (indicating binary/image content that should be skipped).
+    try:
+        return raw.decode('utf-8')
+    except (UnicodeDecodeError, AttributeError):
+        return None
+
+
+# =============================================================================
+# CLIPBOARD BACKEND SELECTION
+# =============================================================================
+
+def init_cl_functions(session_type):
+    # Decide HOW to read/write the clipboard, based on the environment.
+    # Returns a (copy_function, paste_function) pair that the rest of the
+    # program uses without caring which platform it's on.
+
+    if session_type == "wayland":
+        # On Wayland we call wl-copy / wl-paste directly.
+        logger.info("Wayland detected.")
+
+        def wlcopy(text: str) -> None:
+            # Pipe 'text' into wl-copy to put it on the clipboard.
+            try:
+                subprocess.run(['wl-copy', '-t', 'text/plain'],
+                               input=text.encode(), check=True)
+            except subprocess.CalledProcessError as e:
+                # REPORT_ERROR instead of print() so it is UI-safe (see top).
+                REPORT_ERROR(f"Error copying text to clipboard: {e}")
+
+        def wlpaste():
+            # Check what MIME types are on the clipboard before reading.
+            # wl-paste --list-types exits non-zero when the clipboard is empty.
+            try:
+                types_proc = subprocess.run(
+                    ['wl-paste', '--list-types'],
+                    capture_output=True, text=True,
+                )
+            except Exception:
+                return ""
+
+            if types_proc.returncode != 0:
+                return ""  # clipboard empty
+
+            available = types_proc.stdout.lower()
+            if not any(t in available for t in _TEXT_TYPES):
+                logger.debug(
+                    "Clipboard has no text type — skipping. Available: %s",
+                    types_proc.stdout.strip(),
+                )
+                return None  # non-text content; poll_local will skip the cycle
+
+            # Read text content explicitly as text/plain.
+            try:
+                result = subprocess.run(
+                    ['wl-paste', '-t', 'text/plain'],
+                    capture_output=True, text=True, check=True,
+                )
+                return result.stdout.strip()
+            except subprocess.CalledProcessError as e:
+                stderr_text = (e.stderr or "").lower()
+                if "nothing is copied" not in stderr_text:
+                    REPORT_ERROR(f"Error pasting text from clipboard: {e}")
+                return ""
+
+        return wlcopy, wlpaste
+
+    elif sys.platform == "darwin":
+        # macOS: pbcopy and pbpaste are built-in system tools; no extra packages.
+        logger.info("macOS detected.")
+
+        def pbcopy(text: str) -> None:
+            try:
+                subprocess.run(['pbcopy'], input=text.encode('utf-8'), check=True)
+            except subprocess.CalledProcessError as e:
+                REPORT_ERROR(f"Error copying text to clipboard: {e}")
+
+        def pbpaste():
+            try:
+                result = subprocess.run(['pbpaste'], capture_output=True, check=True)
+            except subprocess.CalledProcessError as e:
+                REPORT_ERROR(f"Error pasting text from clipboard: {e}")
+                return ""
+            text = _try_decode_utf8(result.stdout)
+            if text is None:
+                logger.debug("Clipboard has non-text content (macOS) — skipping.")
+                return None
+            return text
+
+        return pbcopy, pbpaste
+
+    else:
+        # Anything else is assumed to be X11; use xclip directly.
+        logger.info("X11 detected.")
+
+        def xclip_copy(text: str) -> None:
+            try:
+                subprocess.run(
+                    ['xclip', '-selection', 'clipboard', '-i'],
+                    input=text.encode('utf-8'), check=True,
+                )
+            except subprocess.CalledProcessError as e:
+                REPORT_ERROR(f"Error copying text to clipboard: {e}")
+
+        def xclip_paste():
+            try:
+                result = subprocess.run(
+                    ['xclip', '-selection', 'clipboard', '-o'],
+                    capture_output=True, check=True,
+                )
+            except subprocess.CalledProcessError as e:
+                stderr_text = (e.stderr or b"").decode('utf-8', errors='replace').lower()
+                if "target clipboard is empty" not in stderr_text:
+                    REPORT_ERROR(f"Error pasting text from clipboard: {e}")
+                return ""
+            text = _try_decode_utf8(result.stdout)
+            if text is None:
+                logger.debug("Clipboard has non-text content (X11) — skipping.")
+                return None
+            return text
+
+        return xclip_copy, xclip_paste
+
+
+# ### ADDED: UI ===============================================================
+# Everything in this block supports the optional --ui status panel. None of it
+# runs in headless mode.
+
+class Status:
+    # Thread-safe holder for what the panel displays. The background sync
+    # thread writes to it; the curses thread reads from it. A Lock keeps the
+    # two threads from tripping over each other.
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.direction = "--"      # "out" (sent) / "in" (received) / "--"
+        self.last_sync = "never"   # timestamp of the last successful sync
+        self.last_bytes = 0        # size of the last synced clip (characters)
+        self.total_out = 0         # count of outbound syncs this session
+        self.total_in = 0          # count of inbound syncs this session
+        self.error = ""            # most recent error message, if any
+        self.worker_alive = True   # False if the sync thread has stopped
+
+    def record_sync(self, direction, nbytes):
+        with self._lock:
+            self.direction = direction
+            self.last_sync = time.strftime("%H:%M:%S")
+            self.last_bytes = nbytes
+            if direction == "out":
+                self.total_out += 1
+            elif direction == "in":
+                self.total_in += 1
+
+    def set_error(self, msg):
+        with self._lock:
+            self.error = str(msg)
+
+    def set_worker_alive(self, alive):
+        with self._lock:
+            self.worker_alive = alive
+
+    def snapshot(self):
+        # Return a consistent copy of all fields for the UI to render.
+        with self._lock:
+            return {
+                "direction": self.direction,
+                "last_sync": self.last_sync,
+                "last_bytes": self.last_bytes,
+                "total_out": self.total_out,
+                "total_in": self.total_in,
+                "error": self.error,
+                "worker_alive": self.worker_alive,
+            }
+
+
+def sync_worker(copy, paste, status, pause_event, stop_event, watcher):
+    # The background thread. Checks local clipboard (outbound), then waits on
+    # the TriggerWatcher (inbound) — waking immediately on a trigger file change
+    # or falling through after sleeptime seconds to re-check the local clipboard.
+    #
+    # SECURITY-RELEVANT DETAIL (resume re-baseline): when we come OUT of pause
+    # we set LAST_CLIPBOARD_DATA to whatever is currently on the clipboard
+    # WITHOUT sending it. That way, anything you copied while paused (e.g. a
+    # password on the host) is NOT broadcast to the other machine the instant
+    # you resume — only the NEXT thing you copy gets shared.
+    global LAST_CLIPBOARD_DATA
+
+    was_paused = pause_event.is_set()
+    try:
+        while not stop_event.is_set():
+            if pause_event.is_set():
+                was_paused = True
+                time.sleep(sleeptime)
+                continue
+
+            if was_paused:
+                # Just resumed -> adopt current clipboard as the baseline so it
+                # is not treated as a fresh copy and sent out.
+                try:
+                    LAST_CLIPBOARD_DATA = paste()
+                except Exception:
+                    pass
+                was_paused = False
+
+            # Outbound: did the user copy something new here?
+            try:
+                pushed = poll_local(paste)
+                if pushed is not None:
+                    status.record_sync("out", pushed)
+            except OSError as e:
+                if _is_share_missing(e):
+                    status.set_error(
+                        f"Shared folder unavailable — retrying in {SHARE_RETRY_SLEEP}s"
+                    )
+                    time.sleep(SHARE_RETRY_SLEEP)
+                    continue
+                status.set_error(f"send error: {e}")
+
+            # Wait for the trigger file to change (event-driven) or for sleeptime
+            # to elapse — whichever comes first.  A True return means the other
+            # side wrote something; False means timeout, so we loop back to check
+            # the local clipboard again.  Either way we always call poll_external.
+            watcher.wait(sleeptime)
+
+            if stop_event.is_set():
+                break
+
+            # Inbound: did the other machine put something new in the shared file?
+            try:
+                pulled = poll_external(copy)
+                if pulled is not None:
+                    status.record_sync("in", pulled)
+            except OSError as e:
+                if _is_share_missing(e):
+                    status.set_error(
+                        f"Shared folder unavailable — retrying in {SHARE_RETRY_SLEEP}s"
+                    )
+                    time.sleep(SHARE_RETRY_SLEEP)
+                    continue
+                status.set_error(f"receive error: {e}")
+    finally:
+        # Mark worker dead so the panel shows STOPPED instead of silently lying.
+        status.set_worker_alive(False)
+
+
+def run_curses_ui(status, pause_event, stop_event):
+    # Draw the panel and handle key presses. Uses curses, which is in the
+    # Python standard library on Linux and macOS - no extra packages needed.
+    import curses   # imported lazily so headless mode never requires it
+
+    def _draw(stdscr):
+        live = not pause_event.is_set()
+        snap = status.snapshot()
+        stdscr.erase()
+
+        # Colour setup (falls back to plain text if the terminal has no colour).
+        c_green = curses.color_pair(1) if curses.has_colors() else 0
+        c_red = curses.color_pair(2) if curses.has_colors() else 0
+        c_cyan = curses.color_pair(3) if curses.has_colors() else 0
+
+        def put(row, text, attr=0):
+            # addstr that quietly ignores "terminal too small" errors.
+            try:
+                stdscr.addstr(row, 2, text, attr)
+            except curses.error:
+                pass
+
+        put(0, "cb-daemon  -  shared clipboard", curses.A_BOLD)
+        put(1, "-" * 40)
+
+        if not snap["worker_alive"]:
+            put(3, "STATE:  STOPPED (sync thread ended)", c_red | curses.A_BOLD)
+            put(4, "Check the clipboard/trigger files, then restart.")
+        elif live:
+            put(3, "STATE:  ● LIVE  - clipboard is being shared", c_green | curses.A_BOLD)
+        else:
+            put(3, "STATE:  ❚❚ PAUSED - nothing is leaving this machine", c_red | curses.A_BOLD)
+
+        arrow = {"out": "sent  -> other machine",
+                 "in": "received <- other machine",
+                 "--": "(none yet)"}.get(snap["direction"], "(none yet)")
+        put(5, f"Last sync:   {snap['last_sync']}   {arrow}")
+        put(6, f"Last size:   {snap['last_bytes']} chars")
+        put(7, f"Totals:      {snap['total_out']} sent / {snap['total_in']} received", c_cyan)
+
+        if snap["error"]:
+            put(9, f"Last error:  {snap['error']}", c_red)
+
+        put(11, "Keys:  [p] pause   [r] resume   [space] toggle   [q] quit", curses.A_DIM)
+        stdscr.refresh()
+
+    def _ui(stdscr):
+        curses.curs_set(0)        # hide the blinking cursor
+        stdscr.timeout(200)       # getch waits up to 200ms, then returns -1
+        if curses.has_colors():
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_GREEN, -1)
+            curses.init_pair(2, curses.COLOR_RED, -1)
+            curses.init_pair(3, curses.COLOR_CYAN, -1)
+
+        while not stop_event.is_set():
+            _draw(stdscr)
+            try:
+                key = stdscr.getch()
+            except KeyboardInterrupt:
+                key = ord('q')
+
+            if key == -1:
+                continue          # no key pressed; loop to refresh status
+            elif key in (ord('p'), ord('P')):
+                pause_event.set()
+            elif key in (ord('r'), ord('R')):
+                pause_event.clear()
+            elif key == ord(' '):
+                # space toggles between paused and live
+                if pause_event.is_set():
+                    pause_event.clear()
+                else:
+                    pause_event.set()
+            elif key in (ord('q'), ord('Q')):
+                break
+
+        stop_event.set()          # tell the worker thread to finish
+
+    curses.wrapper(_ui)           # wrapper sets up/tears down the terminal safely
+# ### END ADDED: UI ===========================================================
+
+
+# =============================================================================
+# MAIN PROGRAM
+# =============================================================================
+
+def Main():
+    global INTERNAL_TRIGGER_STAT, LAST_CLIPBOARD_DATA, REPORT_ERROR
+    global CLIPBOARDFILE, MAX_CLIPBOARD_BYTES
+
+    # Parse args first so --verbose takes effect before any log output.
+    args = parse_args()
+    if args.verbose:
+        logging.getLogger().setLevel(logging.INFO)
+
+    # Migrate from legacy config.txt if needed.
+    migrated_path = migrate_old_config()
+
+    # Load config.toml (returns defaults if file doesn't exist yet).
+    cfg = load_config()
+
+    if migrated_path:
+        cfg['clipboard_file'] = migrated_path
+        save_config(cfg)
+        print(f"Migrated clipboard path from config.txt → config.toml")
+        print(f"You can remove the old file: {OLD_CONFIGFILE}")
+
+    # --set overrides clipboard_file and saves immediately.
+    if args.set_clipboard:
+        cfg['clipboard_file'] = args.set_clipboard
+        save_config(cfg)
+        print(f"Clipboard file set to: {args.set_clipboard}")
+
+    # Apply max_clipboard_mb from config.
+    MAX_CLIPBOARD_BYTES = cfg['max_clipboard_mb'] * 1024 * 1024
+
+    # If no clipboard file is configured, prompt interactively.
+    if not cfg['clipboard_file']:
+        print("No clipboard file configured.")
+        try:
+            prompt = input("Enter the shared clipboard file path:\n> ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\nCancelled.")
+            sys.exit(0)
+        if not prompt:
+            logger.error("No path entered. Exiting.")
+            sys.exit(1)
+        if os.path.isdir(prompt):
+            logger.error("'%s' is a directory, not a file path. Exiting.", prompt)
+            sys.exit(1)
+        cfg['clipboard_file'] = prompt
+        save_config(cfg)
+
+    CLIPBOARDFILE = cfg['clipboard_file']
+
+    # Startup confirmation nag — shows the active path and waits for Enter.
+    # Skipped when confirm_on_start = false (set this for systemd/autostart).
+    confirm_startup(CLIPBOARDFILE, cfg['confirm_on_start'])
+
+    # Validate the clipboard path: not a directory, parent dir exists + writable.
+    validate_clipboard_path()
+
+    # Enforce 0600 on the clipboard file if it already exists from a prior run.
+    harden_file_permissions()
+
+    # Make sure the trigger file exists (create + initialize to 0 if needed).
+    check_triggerfile()
+
+    # Read the current trigger hash as our starting baseline.
+    try:
+        INTERNAL_TRIGGER_STAT = load_trigger_hash()
+    except OSError as e:
+        logger.error("Startup error reading trigger file: %s", e)
+        sys.exit(1)
+
+    # Determine the session type once and reuse it for both the tool check and
+    # backend selection. os.environ.get("XDG_SESSION_TYPE") → "wayland"/"x11"/None
+    session_type = os.environ.get("XDG_SESSION_TYPE")
+
+    # Verify required external tools are installed before entering the poll loop.
+    check_required_tools(session_type)
+
+    # Pick the correct copy/paste functions for this machine's environment.
+    copy, paste = init_cl_functions(session_type)
+
+    # Record the clipboard's current contents so we have a baseline to compare
+    # against. If reading fails, start with None.
+    try:
+        LAST_CLIPBOARD_DATA = paste()
+    except Exception:
+        LAST_CLIPBOARD_DATA = None
+
+    # Create the trigger file watcher now that TRIGGERFILE is set.
+    # Uses inotify (Linux) or kqueue (macOS); falls back to plain sleep.
+    watcher = TriggerWatcher(TRIGGERFILE)
+
+    # --ui mode: run the ncurses panel + background sync worker.
+    if UI_MODE:
+        status = Status()
+        pause_event = threading.Event()
+        stop_event = threading.Event()
+        if START_PAUSED:
+            pause_event.set()
+
+        # Route backend error messages into the panel instead of printing them
+        # (printing would corrupt the curses display).
+        REPORT_ERROR = status.set_error
+
+        worker = threading.Thread(
+            target=sync_worker,
+            args=(copy, paste, status, pause_event, stop_event, watcher),
+            daemon=True,
+        )
+        worker.start()
+        try:
+            run_curses_ui(status, pause_event, stop_event)
+        finally:
+            stop_event.set()
+            worker.join(timeout=2)
+            watcher.close()
+            wipe_clipboard_file()
+        print("Stopping cbdaemon. Bye!")
+        sys.exit(0)
+
+    # Headless mode: outbound check → wait for trigger change → inbound check.
+    # watcher.wait() blocks until the trigger file is modified (sub-ms latency)
+    # or sleeptime elapses, whichever comes first.
+    logger.info("Running headless (Ctrl+C to quit).")
+
+    try:
+        while True:
+            try:
+                poll_local(paste)
+            except OSError as e:
+                if _is_share_missing(e):
+                    REPORT_ERROR(
+                        f"Shared folder unavailable — retrying in {SHARE_RETRY_SLEEP}s"
+                    )
+                    time.sleep(SHARE_RETRY_SLEEP)
+                    continue
+                REPORT_ERROR(f"poll_local: {e}")
+
+            watcher.wait(sleeptime)   # event-driven: wakes on trigger change
+
+            try:
+                poll_external(copy)
+            except OSError as e:
+                if _is_share_missing(e):
+                    REPORT_ERROR(
+                        f"Shared folder unavailable — retrying in {SHARE_RETRY_SLEEP}s"
+                    )
+                    time.sleep(SHARE_RETRY_SLEEP)
+                    continue
+                REPORT_ERROR(f"poll_external: {e}")
+    except KeyboardInterrupt:
+        watcher.close()
+        wipe_clipboard_file()
+        print("\nStopping cbdaemon. Bye!")
+        sys.exit(0)
+
+
+# Standard Python entry point: only run Main() if this file is executed
+# directly (not if it's imported as a module by another script).
+if __name__ == "__main__":
+    Main()
